@@ -143,33 +143,13 @@ def weights_init(m):
 
 def discrepancy(out1, out2):
     return torch.mean(torch.abs(F.softmax(out1)- F.softmax(out2)))
-"""
-def discrepancy(out1, out2):
-    p = F.softmax(out1, dim=-1)
-    _kl = torch.sum(p * (F.log_softmax(out1, dim=-1) - F.log_softmax(out2, dim=-1)), 1)
-    return torch.mean(_kl)
 
-def discrepancy(outputs):
-    # outputs: list [out1, out2, out3, ...]
-    probs = [F.softmax(out, dim=1) for out in outputs]
-    m = torch.stack(probs).mean(dim=0)
-    log_m = m.clamp(min=1e-7).log()
-    losses = [F.kl_div(log_m, p, reduction='batchmean') for p in probs]
-    return sum(losses)/len(losses)
-
-def discrepancy(outputs):
-    probs = [F.softmax(out, dim=1) for out in outputs]
-    m = torch.stack(probs).mean(dim=0)
-    losses = [torch.mean(torch.abs(p - m)) for p in probs]
-    return sum(losses) / len(losses)
-"""
 def discrepancy_matrix(out1, out2):
     out1 = F.softmax(out1,dim=1)
     out2 = F.softmax(out2,dim=1)
     mul = out1.transpose(0, 1).mm(out2)
     loss_dis = torch.sum(mul) - torch.trace(mul)
     return loss_dis
-
 
 class CrossEntropyLabelSmooth(nn.Module):
     def __init__(self, num_classes, epsilon=0.1, use_gpu=True, size_average=True):
@@ -191,243 +171,124 @@ class CrossEntropyLabelSmooth(nn.Module):
             loss = (- targets * log_probs).sum(1)
         return loss
 
-# pseudo labels                                      
+@torch.no_grad()
+def gmm_posterior(h, pi, steps=1, reg=1e-5, eps=1e-8):
+
+    if steps < 1 or reg <= 0:
+        raise ValueError("steps >= 1 and reg > 0 required")
+    n, K = pi.shape
+    r = pi
+
+    for _ in range(steps):
+
+        # Initialization & M-step
+        Nk = r.sum(dim=0)
+        w = Nk / n
+        mu = (r.T @ h) / (Nk[:, None] + eps)
+        log_joint = torch.empty_like(r)
+
+        for k in range(K):
+
+            diff = h - mu[k]
+            cov = diff.T @ (diff * r[:, k:k+1])
+            cov /= Nk[k] + eps
+            cov.diagonal().add_(reg)
+
+            # E-step: Posterior calculation
+            L = torch.linalg.cholesky(cov)
+            z = torch.linalg.solve_triangular(
+                L, diff.T, upper=False
+            )
+            mahal = z.square().sum(dim=0)
+
+            log_det = 2 * L.diagonal().log().sum()
+
+            # log(w_k * N(h_j | mu_k, Sigma_k))
+            log_joint[:, k] = (
+                w[k].log()
+                - 0.5 * (mahal + log_det)
+            )
+
+        # Posterior probability
+        r = F.softmax(log_joint, dim=1)
+
+    return r
+
+@torch.no_grad()          
 def obtain_label(loader, netE, classifiers, args, c=None):
-    start_test = True
+
     netE.eval()
+
     for f in classifiers:
         f.eval()
-    with torch.no_grad():
-        iter_test = iter(loader)
-        for i in range(len(loader)):
-            data = next(iter_test)
-            inputs = data[0]
-            labels = data[1]
-            indexs = data[2]
-            inputs = inputs.cuda()
-            feas = netE(inputs)
-            outputs_list = [f(feas) for f in classifiers]
-            outputs = sum(outputs_list)
-            #torch.stack([outputs1,outputs2]).mean(dim=0)
-            if start_test:
-                all_fea = feas.float().cpu()
-                all_output = outputs.float().cpu()
-                all_label = labels.float()
-                start_test = False
-            else:
-                all_fea = torch.cat((all_fea, feas.float().cpu()), 0)
-                all_output = torch.cat((all_output, outputs.float().cpu()), 0)
-                all_label = torch.cat((all_label, labels.float()), 0)
-                
-    all_output = nn.Softmax(dim=1)(all_output)
-    _, predict = torch.max(all_output, 1)
-    #print("all_label:",all_label.size()[0],"right:",torch.squeeze(predict).float().eq(all_label.data).sum().item())
-    accuracy = torch.sum(torch.squeeze(predict).float() == all_label).item() / float(all_label.size()[0])
-    
-    all_fea = torch.cat((all_fea, torch.ones(all_fea.size(0), 1)), 1)
-    all_fea = (all_fea.t() / torch.norm(all_fea, p=2, dim=1)).t()
-    all_fea = all_fea.float().cpu().numpy()
 
-    K = all_output.size(1)
-    aff = all_output.float().cpu().numpy()
-    initc = aff.transpose().dot(all_fea)
-    initc = initc / (1e-8 + aff.sum(axis=0)[:,None])
-    dd = cdist(all_fea, initc, 'cosine')
-    pred_label = dd.argmin(axis=1)
-    acc = np.sum(pred_label == all_label.float().numpy()) / len(all_fea)
+    device = next(netE.parameters()).device
 
-    for round in range(1):
-        aff = np.eye(K)[pred_label]
-        initc = aff.transpose().dot(all_fea)
-        initc = initc / (1e-8 + aff.sum(axis=0)[:,None])
-        dd = cdist(all_fea, initc, 'cosine')
-        pred_label = dd.argmin(axis=1)
-        acc = np.sum(pred_label == all_label.float().numpy()) / len(all_fea)
+    n = len(loader.dataset)
 
-    log_str = 'Only source accuracy = {:.2f}% -> After the clustering = {:.2f}%'.format(accuracy*100, acc*100)
-    print(log_str+'\n')
+    seen = torch.zeros(
+        n, dtype=torch.bool, device=device
+    )
 
-    """
-    max_iter = getattr(args, 'kmeans_max_iter', 50)
-    tol = getattr(args, 'kmeans_tol', 1e-6)
+    y = torch.empty(
+        n, dtype=torch.long, device=device
+    )
 
-    for it in range(max_iter):
-        prev_label = pred_label
-        prev_initc = initc
+    for i, (images, labels, idx) in enumerate(loader):
 
-        aff = np.eye(K)[pred_label]
-        cnt = aff.sum(axis=0)
-        initc = aff.transpose().dot(all_fea)
-        initc = initc / (1e-8 + cnt[:, None])
+        images = images.to(device)
+        feat = netE(images)
+        logits = sum(f(feat) for f in classifiers)
+        feat = feat.float()
 
-        empty = (cnt == 0)
-        if empty.any():
-            initc[empty] = prev_initc[empty]
+        ones = feat.new_ones((feat.size(0), 1))
+        h_batch = torch.cat([feat, ones], dim=1)
+        h_batch = F.normalize(h_batch, p=2, dim=1)
 
-        dd = cdist(all_fea, initc, 'cosine')
-        pred_label = dd.argmin(axis=1)
+        if i == 0:
 
-        n_changed = int((pred_label != prev_label).sum())
-        pn = prev_initc / (1e-8 + np.linalg.norm(prev_initc, axis=1, keepdims=True))
-        cn = initc      / (1e-8 + np.linalg.norm(initc,      axis=1, keepdims=True))
-        shift = np.abs(cn - pn).max()
+            h = h_batch.new_empty(
+                (n, h_batch.size(1))
+            )
 
-        if n_changed == 0 or shift < tol:
-            break
+            pi = h_batch.new_empty(
+                (n, logits.size(1))
+            )
 
-    acc = np.sum(pred_label == all_label.float().numpy()) / len(all_fea)
+        idx = idx.to(device).long().reshape(-1)
+        h[idx] = h_batch
+        pi[idx] = F.softmax(logits.float(), dim=1)
+        y[idx] = labels.to(device).long().reshape(-1)
+        seen[idx] = True
 
-    log_str = 'Only source accuracy = {:.2f}% -> After the clustering = {:.2f}% (kmeans iters = {}, changed = {})'.format(
-        accuracy * 100, acc * 100, it + 1, n_changed)
-    print(log_str + '\n')
-    """
-    return pred_label.astype('int')
-    
-"""
-def gradient_discrepancy_loss(args, preds_s1,preds_s2, src_y, preds_t1, preds_t2, tgt_y, netE, netC1, netC2):
-    loss_w = Weighted_CrossEntropy
-    loss = nn.CrossEntropyLoss()
-    #CrossEntropyLabelSmooth(num_classes=args.class_num, epsilon=0.1)
-    total_loss = 0
-    c_candidate = list(range(args.class_num))
-    random.shuffle(c_candidate)
-    # gmn iterations
-    for c in c_candidate[0:args.gmn_N]:
-        # gm loss
-        gm_loss = 0
+    if n == 0 or not seen.all():
+        raise ValueError(
+            "Missing target samples in pseudo-label loader"
+        )
 
-        src_ind = (src_y == c).nonzero().squeeze()
-        #print("src_y,",src_y,"src_ind:",src_ind)
-        tgt_ind = (tgt_y == c).nonzero().squeeze()
-        if src_ind.shape == torch.Size([]) or tgt_ind.shape == torch.Size([]) or src_ind.shape == torch.Size([0]) or tgt_ind.shape == torch.Size([0]):
-            continue
+    r = gmm_posterior(
+        h,
+        pi,
+        steps=getattr(args, "gmm_steps", 1),
+        reg=getattr(args, "gmm_reg", 1e-5),
+    )
 
-        p_s1 = preds_s1[src_ind]
-        p_s2 = preds_s2[src_ind]
-        p_t1 = preds_t1[tgt_ind]
-        p_t2 = preds_t2[tgt_ind]
-        s_y = src_y[src_ind]
-        t_y = tgt_y[tgt_ind]
-        
-        #print("src_ind:",s_y,"tgt_ind:",t_y)
+    pred_label = r.argmax(dim=1)
 
-        src_loss1 = loss(p_s1 , s_y)
-        
-        tgt_loss1 = loss_w(p_t1 , t_y)
+    before = (
+        pi.argmax(dim=1) == y
+    ).float().mean().item()
 
-        src_loss2 = loss(p_s2 , s_y)
-        tgt_loss2 = loss_w(p_t2 , t_y)
+    after = (
+        pred_label == y
+    ).float().mean().item()
 
-        grad_cossim11 = []
-        #grad_mse11 = []
-        grad_cossim22 = []
-        #grad_mse22 = []
+    print(
+        f"Ensemble: {before:.2%} "
+        f"-> GMM: {after:.2%}"
+    )
 
-        #netE+C1
-        for n, p in netC1.named_parameters():
-            # if len(p.shape) == 1: continue
-
-            real_grad = grad([src_loss1],
-                                [p],
-                                create_graph=True,
-                                only_inputs=True,
-                                allow_unused=False)[0]
-            fake_grad = grad([tgt_loss1],
-                                [p],
-                                create_graph=True,
-                                only_inputs=True,
-                                allow_unused=False)[0]
-
-            if len(p.shape) > 1:
-                _cossim = F.cosine_similarity(fake_grad, real_grad, dim=1).mean()
-            else:
-                _cossim = F.cosine_similarity(fake_grad, real_grad, dim=0)
-            #_mse = F.mse_loss(fake_grad, real_grad)
-            grad_cossim11.append(_cossim)
-            #grad_mse.append(_mse)
-
-        grad_cossim1 = torch.stack(grad_cossim11)
-        gm_loss1 = (1.0 - grad_cossim1).sum()
-        #grad_mse1 = torch.stack(grad_mse)
-        #gm_loss1 = (1.0 - grad_cossim1).sum() * args.Q + grad_mse1.sum() * args.Z
-        #netE+C2
-        for n, p in netC2.named_parameters():
-            # if len(p.shape) == 1: continue
-
-            real_grad = grad([src_loss2],
-                                [p],
-                                create_graph=True,
-                                only_inputs=True)[0]
-            fake_grad = grad([tgt_loss2],
-                                [p],
-                                create_graph=True,
-                                only_inputs=True)[0]
-
-            if len(p.shape) > 1:
-                _cossim = F.cosine_similarity(fake_grad, real_grad, dim=1).mean()
-            else:
-                _cossim = F.cosine_similarity(fake_grad, real_grad, dim=0)
-            #_mse = F.mse_loss(fake_grad, real_grad)
-            grad_cossim22.append(_cossim)
-            #grad_mse.append(_mse)
-
-        grad_cossim2 = torch.stack(grad_cossim22)
-        #grad_mse2 = torch.stack(grad_mse)
-        #gm_loss2 = (1.0 - grad_cossim2).sum() * args.Q + grad_mse2.sum() * args.Z
-        gm_loss2 = (1.0 - grad_cossim2).sum()
-        gm_loss = (gm_loss1 + gm_loss2)/2.0
-        total_loss += gm_loss
-        
-    return total_loss/args.gmn_N
-"""
-
-def gradient_discrepancy_loss_margin(args, preds_s, s_y, preds_t, t_y, netE, classifiers):
-    loss_w = Weighted_CrossEntropy
-    loss = nn.CrossEntropyLoss()
-    #CrossEntropyLabelSmooth(num_classes=args.class_num, epsilon=0.1)
-    # gm loss
-    gm_loss_list = []
-
-    #print("src_ind:",s_y,"tgt_ind:",t_y)
-
-    for p_s, p_t, netC in zip (preds_s, preds_t, classifiers):
-
-        src_loss = loss(p_s, s_y)
-        tgt_loss = loss_w(p_t, t_y)
-        grad_cossim_list = []
-        for n, p in netC.named_parameters():
-
-            real_grad = grad([src_loss],
-                                [p],
-                                create_graph = True,
-                                only_inputs = True,
-                                allow_unused = False)[0]
-            fake_grad = grad([tgt_loss],
-                                [p],
-                                create_graph=True,
-                                only_inputs=True,
-                                allow_unused=False)[0]
-            
-            if len(p.shape) > 1:
-                _cossim = F.cosine_similarity(fake_grad, real_grad, dim=1).mean()
-            else:
-                _cossim = F.cosine_similarity(fake_grad, real_grad, dim=0)
-            grad_cossim_list.append(_cossim)
-        params = [p for n, p in netC.named_parameters()]
-        real_grads = grad([src_loss], params, create_graph=True, only_inputs=True, allow_unused=False)
-        fake_grads = grad([tgt_loss], params, create_graph=True, only_inputs=True, allow_unused=False)
-
-        real_flat = torch.cat([g.reshape(-1) for g in real_grads])
-        fake_flat = torch.cat([g.reshape(-1) for g in fake_grads])
-        gm_loss_i = 1.0 - F.cosine_similarity(fake_flat.unsqueeze(0), real_flat.unsqueeze(0)).squeeze()
-        gm_loss_list.append(gm_loss_i)
-
-    if not gm_loss_list:
-        return torch.tensor(0.0, device = s_y.device)
-    
-    gm_loss = torch.stack(gm_loss_list).mean()
-    return gm_loss
-
+    return pred_label.cpu().numpy()
 
 def Entropy_div(input_):
     epsilon = 1e-5
